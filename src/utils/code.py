@@ -243,11 +243,16 @@ def _parse_timecode_to_seconds(value: str | float | int) -> float | None:
 
 
 def _extract_annotation_intervals(
-    data: dict,
+    data: dict | list,
     segment_key: str = "video_descriptions",
 ) -> list[tuple[float, float]]:
     """Extract sorted ``(start_s, end_s)`` intervals from annotation JSON."""
-    raw_segments = data.get(segment_key)
+    if isinstance(data, list):
+        raw_segments = data
+    elif isinstance(data, dict):
+        raw_segments = data.get(segment_key)
+    else:
+        return []
     if not isinstance(raw_segments, list):
         return []
 
@@ -268,12 +273,17 @@ def _extract_annotation_intervals(
 
 
 def _extract_annotation_segment_texts(
-    data: dict,
+    data: dict | list,
     segment_key: str = "video_descriptions",
     segment_text_key: str = "text",
 ) -> list[tuple[float, float, str]]:
     """Extract sorted ``(start_s, end_s, text)`` items from annotation JSON."""
-    raw_segments = data.get(segment_key)
+    if isinstance(data, list):
+        raw_segments = data
+    elif isinstance(data, dict):
+        raw_segments = data.get(segment_key)
+    else:
+        return []
     if not isinstance(raw_segments, list):
         return []
 
@@ -390,12 +400,31 @@ def _exact_text_edits(
     return out
 
 
-def _preview_text(text: str, max_chars: int = 220) -> str:
-    """Return a one-line preview for readable log output."""
+def _preview_text(text: str, max_chars: int = 140) -> str:
+    """Return a compact one-line preview for readable log output."""
     compact = " ".join(text.split())
     if len(compact) <= max_chars:
         return compact
     return compact[: max_chars - 3] + "..."
+
+
+def _segment_preview(item: dict[str, Any]) -> str:
+    """Format a concise segment time label for the diff report."""
+    if item.get("time_changed"):
+        return (
+            f"{_format_seconds_hhmmss(item['before_t0'])} - {_format_seconds_hhmmss(item['before_t1'])} "
+            f"-> {_format_seconds_hhmmss(item['after_t0'])} - {_format_seconds_hhmmss(item['after_t1'])}"
+        )
+    return (
+        f"{_format_seconds_hhmmss(item['before_t0'])} - {_format_seconds_hhmmss(item['before_t1'])}"
+    )
+
+
+def _segment_time_label(item: dict[str, Any]) -> str:
+    return (
+        f"{_format_seconds_hhmmss(item['before_t0'])} - "
+        f"{_format_seconds_hhmmss(item['before_t1'])}"
+    )
 
 
 def _diff_video_descriptions_single_file(
@@ -420,8 +449,21 @@ def _diff_video_descriptions_single_file(
     with open(after_path) as f:
         after_data = json.load(f)
 
-    raw_before = before_data.get(segment_key)
-    raw_after = after_data.get(segment_key)
+    def _extract_segments(payload: Any, path: Path) -> list[Any]:
+        if isinstance(payload, list):
+            return payload
+        if isinstance(payload, dict):
+            segments = payload.get(segment_key, [])
+            if isinstance(segments, list):
+                return segments
+            raise ValueError(f"'{segment_key}' is not a list in {path}")
+        raise ValueError(
+            f"Expected top-level list or dict with '{segment_key}' in {path}, "
+            f"got {type(payload).__name__}"
+        )
+
+    raw_before = _extract_segments(before_data, before_path)
+    raw_after = _extract_segments(after_data, after_path)
     if not isinstance(raw_before, list):
         raise ValueError(f"'{segment_key}' is not a list in {before_path}")
     if not isinstance(raw_after, list):
@@ -505,8 +547,20 @@ def _diff_video_descriptions_single_file(
     added_segments = [s for s in after_unmatched if id(s) not in boundary_after_ids]
 
     changed_content_on_same_times: list[dict[str, Any]] = []
+    content_change_items: list[dict[str, Any]] = []
     for bseg, aseg in same_interval_pairs:
         if bseg["text"] != aseg["text"]:
+            content_change_items.append(
+                {
+                    "before_t0": bseg["start_s"],
+                    "before_t1": bseg["end_s"],
+                    "after_t0": bseg["start_s"],
+                    "after_t1": aseg["end_s"],
+                    "time_changed": False,
+                    "before_text": bseg["text"],
+                    "after_text": aseg["text"],
+                }
+            )
             changed_content_on_same_times.append(
                 {
                     "start_s": bseg["start_s"],
@@ -523,6 +577,18 @@ def _diff_video_descriptions_single_file(
 
     modified_segments: list[dict[str, Any]] = []
     for bseg, aseg, iou in boundary_pairs:
+        if bseg["text"] != aseg["text"]:
+            content_change_items.append(
+                {
+                    "before_t0": bseg["start_s"],
+                    "before_t1": bseg["end_s"],
+                    "after_t0": aseg["start_s"],
+                    "after_t1": aseg["end_s"],
+                    "time_changed": True,
+                    "before_text": bseg["text"],
+                    "after_text": aseg["text"],
+                }
+            )
         modified_segments.append(
             {
                 "before_t0": bseg["start_s"],
@@ -594,6 +660,7 @@ def _diff_video_descriptions_single_file(
             for s in removed_segments
         ],
         "modified_segments": modified_segments,
+        "content_changes": content_change_items,
         "boundary_examples": [
             {
                 "before_t0": b["start_s"],
@@ -611,91 +678,20 @@ def _diff_video_descriptions_single_file(
 
     if print_report:
         print("")
-        print("=== video_descriptions diff report ===")
-        print(f"Before file: {before_path}")
-        print(f"After file : {after_path}")
-        print(f"Segments   : before={len(before_segments)} | after={len(after_segments)}")
-        print(
-            "Durations  : "
-            f"before={before_total_duration:.3f}s | after={after_total_duration:.3f}s"
-        )
-        print(
-            "Time match : "
-            f"same={same_time_count}, "
-            f"boundary_edits={len(boundary_pairs)}, "
-            f"removed={len(removed_segments)}, "
-            f"added={len(added_segments)}"
-        )
-        print(f"Text edits : same-time segments with changed text={len(changed_content_on_same_times)}")
-        print(f"Modified   : total modified segments={len(modified_segments)}")
+        print(f"=== Diff for file with name: {before_path.name}  ===")
+        if not content_change_items:
+            print("No text changes in matched segments.")
+            return report
 
-        if added_segments:
-            print("")
-            print("Added segments:")
-            for aseg in added_segments:
-                print(
-                    "  Added a new segment with this text description: "
-                    f"\"{_preview_text(aseg['text'])}\" "
-                    f"(time {_format_seconds_hhmmss(aseg['start_s'])}-{_format_seconds_hhmmss(aseg['end_s'])})"
-                )
-
-        if removed_segments:
-            print("")
-            print("Deleted segments:")
-            for bseg in removed_segments:
-                print(
-                    "  "
-                    "Deleted segment: "
-                    f"\"{_preview_text(bseg['text'])}\" "
-                    f"(time {_format_seconds_hhmmss(bseg['start_s'])}-{_format_seconds_hhmmss(bseg['end_s'])})"
-                )
-
-        if boundary_pairs:
-            print("")
-            print("Modified segments (time changed):")
-            for bseg, aseg, iou in boundary_pairs[:max_boundary_examples]:
-                print(
-                    "  "
-                    "Modified segment time from "
-                    f"{_format_seconds_hhmmss(bseg['start_s'])}-{_format_seconds_hhmmss(bseg['end_s'])} "
-                    "to "
-                    f"{_format_seconds_hhmmss(aseg['start_s'])}-{_format_seconds_hhmmss(aseg['end_s'])} "
-                    f"(d_start={aseg['start_s'] - bseg['start_s']:+.3f}s, "
-                    f"d_end={aseg['end_s'] - bseg['end_s']:+.3f}s, IoU={iou:.2f})"
-                )
-                if bseg["text"] != aseg["text"]:
-                    print("    Content for this modified segment also changed:")
-                    diff_lines = _compact_text_diff(
-                        bseg["text"],
-                        aseg["text"],
-                        max_lines=max_text_diff_lines,
-                    )
-                    for line in diff_lines:
-                        print(f"      {line}")
-            if len(boundary_pairs) > max_boundary_examples:
-                print(
-                    "  "
-                    f"... {len(boundary_pairs) - max_boundary_examples} more modified-time"
-                    " segments not shown"
-                )
-
-        if changed_content_on_same_times:
-            print("")
-            print("Modified segments (same time, content changed):")
-            for item in changed_content_on_same_times[:max_text_diff_examples]:
-                print(
-                    "  "
-                    "Modified segment content at time "
-                    f"{_format_seconds_hhmmss(item['start_s'])}-{_format_seconds_hhmmss(item['end_s'])}:"
-                )
-                for line in item["diff_lines"]:
-                    print(f"    {line}")
-            if len(changed_content_on_same_times) > max_text_diff_examples:
-                print(
-                    "  "
-                    f"... {len(changed_content_on_same_times) - max_text_diff_examples} more"
-                    " modified-content segments not shown"
-                )
+        show_count = min(len(content_change_items), max_text_diff_examples)
+        for idx, item in enumerate(content_change_items[:show_count], start=1):
+            print(f"{idx}. time segment: {_segment_time_label(item)}")
+            print(f"   before: {_preview_text(item['before_text'])}")
+            print(f"   after : {_preview_text(item['after_text'])}")
+        if len(content_change_items) > show_count:
+            print(
+                f"... {len(content_change_items) - show_count} more changed segments not shown."
+            )
 
     return report
 
@@ -734,7 +730,6 @@ def diff_video_descriptions(
     processed_files: list[str] = []
     missing_in_after: list[str] = []
     per_file_reports: dict[str, dict[str, Any]] = {}
-
     totals = {
         "num_segments_before": 0,
         "num_segments_after": 0,
@@ -771,36 +766,6 @@ def diff_video_descriptions(
         for key in totals:
             totals[key] += file_report[key]
 
-    print("")
-    print("=== aggregate video_descriptions diff report ===")
-    print(f"Before folder: {before_dir}")
-    print(f"After folder : {after_dir}")
-    print(f"Files        : processed={len(processed_files)} | missing_in_after={len(missing_in_after)}")
-    print(
-        "Segments     : "
-        f"before={totals['num_segments_before']} | after={totals['num_segments_after']}"
-    )
-    print(
-        "Durations    : "
-        f"before={totals['before_total_duration_s']:.3f}s | "
-        f"after={totals['after_total_duration_s']:.3f}s"
-    )
-    print(
-        "Time match   : "
-        f"same={totals['same_time_count']}, "
-        f"boundary_edits={totals['likely_boundary_edit_count']}, "
-        f"removed={totals['removed_time_count']}, "
-        f"added={totals['added_time_count']}"
-    )
-    print(
-        "Text edits   : "
-        f"same-time segments with changed text={totals['changed_text_same_time_count']}"
-    )
-    if missing_in_after:
-        print("Missing files in after folder:")
-        for name in missing_in_after:
-            print(f"  - {name}")
-
     return {
         "before_folder": str(before_dir),
         "after_folder": str(after_dir),
@@ -812,6 +777,28 @@ def diff_video_descriptions(
         "totals": totals,
         "per_file_reports": per_file_reports,
     }
+
+
+def get_diff(
+    before_annotations_folder: str | Path,
+    after_annotations_folder: str | Path,
+    *,
+    print_per_file_report: bool = True,
+    max_text_diff_examples: int = 10,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Backward-compatible wrapper for students: compare two annotation folders.
+
+    The implementation delegates to :func:`diff_video_descriptions` so all
+    behavior remains consistent with the existing diff routine.
+    """
+    kwargs["print_per_file_report"] = print_per_file_report
+    kwargs["max_text_diff_examples"] = max_text_diff_examples
+    return diff_video_descriptions(
+        before_annotations_folder,
+        after_annotations_folder,
+        **kwargs,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1046,7 +1033,7 @@ def get_video_embeddings(
                 )
 
             task_idx = len(decode_tasks)
-            decode_tasks.append((task_idx, vf, vf.stem, False, None))
+            decode_tasks.append((task_idx, vf, f"{vf.stem}#seg000", False, None))
             task_is_interval[task_idx] = False
             total_fallback_videos += 1
 
@@ -1143,7 +1130,7 @@ def get_video_embeddings(
     return embeddings, labels
 
 
-def _extract_caption(data: dict, caption_key: str) -> str | None:
+def _extract_caption(data: dict | list, caption_key: str) -> str | None:
     """Extract a plain-text caption from a JSON annotation dict.
 
     Handles two formats:
@@ -1156,35 +1143,70 @@ def _extract_caption(data: dict, caption_key: str) -> str | None:
 
     Returns *None* if no caption could be extracted.
     """
-    raw = data.get(caption_key)
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            raw = item.get(caption_key)
+            if isinstance(raw, str):
+                raw = raw.strip()
+                if raw:
+                    break
+        else:
+            raw = None
+    else:
+        raw = data.get(caption_key)
+
     if raw is None:
         return None
 
+    # If caption items live as segment text on the top-level list, use that.
+    if isinstance(data, list) and not isinstance(raw, str):
+        fallback_text: list[str] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            seg_text = item.get(caption_key)
+            if isinstance(seg_text, str):
+                seg_text = seg_text.strip()
+                if seg_text:
+                    fallback_text.append(seg_text)
+            seg_text = item.get("text")
+            if isinstance(seg_text, str):
+                seg_text = seg_text.strip()
+                if seg_text and seg_text not in fallback_text:
+                    fallback_text.append(seg_text)
+        if fallback_text:
+            return " ".join(fallback_text)
+        return None
+
+    if not isinstance(raw, str):
+        return None
+
     # If the value is already a clean string (not JSON-encoded), use it.
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        # Detect stringified JSON (starts with '[' or '{')
-        if stripped and stripped[0] in ("[", "{"):
-            try:
-                inner = json.loads(stripped)
-                # Unwrap single-element list
-                if isinstance(inner, list) and len(inner) > 0:
-                    inner = inner[0]
-                if isinstance(inner, dict):
-                    # Prefer multimodal > video_only > summary > first string
-                    for key in ("summary_multimodal", "summary_video_only", "summary"):
-                        if key in inner and isinstance(inner[key], str):
-                            return inner[key]
-                    # Fallback: grab the first string value
-                    for v in inner.values():
-                        if isinstance(v, str) and len(v) > 20:
-                            return v
-                # If inner is itself a string, use it
-                if isinstance(inner, str):
-                    return inner
-            except (json.JSONDecodeError, TypeError):
-                pass  # not valid JSON — treat as plain text
-        return raw
+    stripped = raw.strip()
+    # Detect stringified JSON (starts with '[' or '{')
+    if stripped and stripped[0] in ("[", "{"):
+        try:
+            inner = json.loads(stripped)
+            # Unwrap single-element list
+            if isinstance(inner, list) and len(inner) > 0:
+                inner = inner[0]
+            if isinstance(inner, dict):
+                # Prefer multimodal > video_only > summary > first string
+                for key in ("summary_multimodal", "summary_video_only", "summary"):
+                    if key in inner and isinstance(inner[key], str):
+                        return inner[key]
+                # Fallback: grab the first string value
+                for v in inner.values():
+                    if isinstance(v, str) and len(v) > 20:
+                        return v
+            # If inner is itself a string, use it
+            if isinstance(inner, str):
+                return inner
+        except (json.JSONDecodeError, TypeError):
+            pass  # not valid JSON — treat as plain text
+    return stripped
 
     return None
 
@@ -1400,6 +1422,7 @@ def plot_similarity_matrix(
     align_by_labels: bool = True,
     draw_filename_boundaries: bool = True,
     show: bool = True,
+    split_by_video: bool = True,
 ):
     """Plot the cosine-similarity matrix between text and video embeddings.
 
@@ -1413,10 +1436,14 @@ def plot_similarity_matrix(
         labels: Optional tick labels.  Auto-detected from tuples if not given.
         align_by_labels: If *True* and both text/video labels are available,
             align rows/columns by exact shared labels before plotting.
+        split_by_video: If *True*, plot one matrix per base video id inferred from
+            segment labels (e.g. ``<video>#seg000``).
         show: If *True* (default), display the plot immediately.
 
     Returns:
-        The matplotlib ``Figure`` when ``show=False``; otherwise ``None``.
+        The matplotlib ``Figure`` when ``show=False`` (or a ``dict`` of
+        ``video_id -> Figure`` when ``split_by_video=True`` and ``show=False``);
+        otherwise ``None``.
     """
     import matplotlib.pyplot as plt
 
@@ -1427,11 +1454,28 @@ def plot_similarity_matrix(
         video_embeddings, _vid_labels = video_embeddings
     if isinstance(text_embeddings, (tuple, list)) and len(text_embeddings) == 2:
         text_embeddings, _txt_labels = text_embeddings
+
+    def _normalize_labels(raw_labels: Any) -> list[str] | None:
+        if raw_labels is None:
+            return None
+        if isinstance(raw_labels, np.ndarray):
+            raw_labels = raw_labels.tolist()
+        if isinstance(raw_labels, tuple):
+            raw_labels = list(raw_labels)
+        if not isinstance(raw_labels, list):
+            return None
+        return [str(x) for x in raw_labels]
+
     if labels is None:
         if _vid_labels is not None:
             labels = _vid_labels
         elif _txt_labels is not None:
             labels = _txt_labels
+
+    _vid_labels = _normalize_labels(_vid_labels)
+    _txt_labels = _normalize_labels(_txt_labels)
+    if labels is not None and not isinstance(labels, list):
+        labels = [str(x) for x in labels] if isinstance(labels, (tuple, np.ndarray, list)) else [str(labels)]
 
     video_np = np.asarray(video_embeddings)
     text_np = np.asarray(text_embeddings)
@@ -1450,6 +1494,32 @@ def plot_similarity_matrix(
         except ValueError as exc:
             # keep original order when there is nothing to align
             print(f"Label alignment skipped: {exc}")
+    elif (
+        align_by_labels
+        and _vid_labels is not None
+        and _txt_labels is not None
+    ):
+        print(
+            "Label alignment skipped: no shared labels between video/text embeddings."
+        )
+
+    def _make_square(
+        matrix: np.ndarray,
+        vid_labels: list[str],
+        txt_labels: list[str],
+    ) -> tuple[np.ndarray, list[str], list[str]]:
+        n_text, n_video = matrix.shape
+        if n_text == n_video:
+            return matrix, vid_labels, txt_labels
+
+        n = max(n_text, n_video)
+        square = np.zeros((n, n), dtype=matrix.dtype)
+        square[:n_text, :n_video] = matrix
+        if n > n_text:
+            txt_labels = txt_labels + [""] * (n - n_text)
+        if n > n_video:
+            vid_labels = vid_labels + [""] * (n - n_video)
+        return square, vid_labels, txt_labels
 
     sim_matrix = text_np @ video_np.T
     n_text, n_video = sim_matrix.shape
@@ -1464,48 +1534,152 @@ def plot_similarity_matrix(
     if _txt_labels is None:
         _txt_labels = [f"sample_{i}" for i in range(n_text)]
 
+    def _base_name(lbl: str) -> str:
+        if not isinstance(lbl, str):
+            return str(lbl)
+        return lbl.split("#", 1)[0]
+
+    def _render_matrix(
+        matrix: np.ndarray,
+        vid_labels: list[str],
+        txt_labels: list[str],
+        title: str,
+    ):
+        n_local_video = matrix.shape[1]
+        n_local_text = matrix.shape[0]
+        fig, ax = plt.subplots(
+            figsize=(max(5, n_local_video * 0.8), max(4, n_local_text * 0.7))
+        )
+        im = ax.imshow(matrix, cmap="viridis", aspect="auto")
+        ax.set_xticks(range(n_local_video))
+        ax.set_yticks(range(n_local_text))
+        ax.set_xticklabels(vid_labels, rotation=45, ha="right", fontsize=8)
+        ax.set_yticklabels(txt_labels, fontsize=8)
+        ax.set_xlabel("Video")
+        ax.set_ylabel("Text")
+        ax.set_title(title)
+
+        if draw_filename_boundaries:
+            for idx in range(1, n_local_video):
+                if _base_name(vid_labels[idx]) != _base_name(vid_labels[idx - 1]):
+                    ax.axvline(
+                        x=idx - 0.5,
+                        color="red",
+                        linewidth=2.6,
+                        alpha=1.0,
+                        zorder=5,
+                    )
+            for idx in range(1, n_local_text):
+                if _base_name(txt_labels[idx]) != _base_name(txt_labels[idx - 1]):
+                    ax.axhline(
+                        y=idx - 0.5,
+                        color="red",
+                        linewidth=2.6,
+                        alpha=1.0,
+                        zorder=5,
+                    )
+
+        for i in range(n_local_text):
+            for j in range(n_local_video):
+                color = "white" if matrix[i, j] < matrix.mean() else "black"
+                ax.text(
+                    j,
+                    i,
+                    f"{matrix[i, j]:.2f}",
+                    ha="center",
+                    va="center",
+                    fontsize=7,
+                    color=color,
+                )
+
+        plt.colorbar(im, label="cosine similarity")
+        plt.tight_layout()
+        if show:
+            plt.show()
+
+        n = min(n_local_text, n_local_video)
+        diag_mean = float(np.mean(np.diag(matrix[:n, :n])))
+        mask = ~np.eye(n, dtype=bool)
+        off_diag_mean = float(np.mean(matrix[:n, :n][mask])) if n > 1 else float("nan")
+        print(f"Diagonal mean:     {diag_mean:.4f}")
+        print(f"Off-diagonal mean: {off_diag_mean:.4f}")
+        print(f"Gap:               {diag_mean - off_diag_mean:.4f}")
+        return fig
+
+    if split_by_video:
+        if _vid_labels is None or _txt_labels is None:
+            raise ValueError(
+                "split_by_video=True requires labels for both video and text embeddings."
+            )
+
+        video_groups: dict[str, list[int]] = {}
+        text_groups: dict[str, list[int]] = {}
+        for idx, lab in enumerate(_vid_labels):
+            video_groups.setdefault(_base_name(str(lab)), []).append(idx)
+        for idx, lab in enumerate(_txt_labels):
+            text_groups.setdefault(_base_name(str(lab)), []).append(idx)
+
+        common_videos = sorted(set(video_groups) & set(text_groups))
+        if common_videos:
+            figures: dict[str, Any] = {}
+            for vid in common_videos:
+                v_idx = video_groups[vid]
+                t_idx = text_groups[vid]
+                if not v_idx or not t_idx:
+                    continue
+                sub_vid_labels = [str(_vid_labels[i]) for i in v_idx]
+                sub_txt_labels = [str(_txt_labels[i]) for i in t_idx]
+                sub_video_np = video_np[v_idx]
+                sub_text_np = text_np[t_idx]
+
+                if align_by_labels:
+                    try:
+                        sub_video_np, sub_text_np, aligned_labels = align_embeddings_by_labels(
+                            sub_video_np, sub_vid_labels, sub_text_np, sub_txt_labels
+                        )
+                        sub_vid_labels = aligned_labels
+                        sub_txt_labels = aligned_labels
+                    except ValueError:
+                        pass
+
+                sub_matrix = sub_text_np @ sub_video_np.T
+                sub_matrix_aligned, sub_vid_labels_aligned, sub_txt_labels_aligned = _make_square(
+                    sub_matrix,
+                    sub_vid_labels,
+                    sub_txt_labels,
+                )
+                figures[vid] = _render_matrix(
+                    sub_matrix_aligned,
+                    sub_vid_labels_aligned,
+                    sub_txt_labels_aligned,
+                    f"Text\u2013Video Cosine Similarity ({vid})",
+                )
+            return None if show else figures
+
+        print(
+            "No overlapping video IDs found for split_by_video=True; "
+            "falling back to a single square matrix."
+        )
+
+    sim_matrix, _vid_labels, _txt_labels = _make_square(sim_matrix, _vid_labels, _txt_labels)
+
     fig, ax = plt.subplots(
-        figsize=(max(5, n_video * 0.8), max(4, n_text * 0.7))
+        figsize=(max(5, len(_vid_labels) * 0.8), max(4, len(_txt_labels) * 0.7))
     )
     im = ax.imshow(sim_matrix, cmap="viridis", aspect="auto")
-    ax.set_xticks(range(n_video))
-    ax.set_yticks(range(n_text))
-    ax.set_xticklabels(_vid_labels[:n_video], rotation=45, ha="right", fontsize=8)
-    ax.set_yticklabels(_txt_labels[:n_text], fontsize=8)
+    n_video_sq = sim_matrix.shape[1]
+    n_text_sq = sim_matrix.shape[0]
+    ax.set_xticks(range(n_video_sq))
+    ax.set_yticks(range(n_text_sq))
+    ax.set_xticklabels(_vid_labels, rotation=45, ha="right", fontsize=8)
+    ax.set_yticklabels(_txt_labels, fontsize=8)
     ax.set_xlabel("Video")
     ax.set_ylabel("Text")
     ax.set_title("Text\u2013Video Cosine Similarity")
 
-    if draw_filename_boundaries:
-        def _base_name(lbl: str) -> str:
-            if not isinstance(lbl, str):
-                return str(lbl)
-            if "#seg" in lbl:
-                return lbl.split("#seg", 1)[0]
-            return lbl.rsplit("#", 1)[0] if "#" in lbl else lbl
-
-        for idx in range(1, n_video):
-            if _base_name(_vid_labels[idx]) != _base_name(_vid_labels[idx - 1]):
-                ax.axvline(
-                    x=idx - 0.5,
-                    color="red",
-                    linewidth=2.6,
-                    alpha=1.0,
-                    zorder=5,
-                )
-        for idx in range(1, n_text):
-            if _base_name(_txt_labels[idx]) != _base_name(_txt_labels[idx - 1]):
-                ax.axhline(
-                    y=idx - 0.5,
-                    color="red",
-                    linewidth=2.6,
-                    alpha=1.0,
-                    zorder=5,
-                )
-
     # Annotate cells
-    for i in range(n_text):
-        for j in range(n_video):
+    for i in range(n_text_sq):
+        for j in range(n_video_sq):
             color = "white" if sim_matrix[i, j] < sim_matrix.mean() else "black"
             ax.text(
                 j, i, f"{sim_matrix[i, j]:.2f}",
@@ -1518,13 +1692,251 @@ def plot_similarity_matrix(
         plt.show()
 
     # Retrieval statistics
-    n = min(n_text, n_video)
+    n = min(sim_matrix.shape[0], sim_matrix.shape[1])
     diag_mean = float(np.mean(np.diag(sim_matrix[:n, :n])))
     mask = ~np.eye(n, dtype=bool)
     off_diag_mean = float(np.mean(sim_matrix[:n, :n][mask])) if n > 1 else float("nan")
     print(f"Diagonal mean:     {diag_mean:.4f}")
     print(f"Off-diagonal mean: {off_diag_mean:.4f}")
     print(f"Gap:               {diag_mean - off_diag_mean:.4f}")
+
+    return None if show else fig
+
+
+def plot_similarity_matrix_side_by_side(
+    before_video_data,
+    before_text_data,
+    after_video_data,
+    after_text_data,
+    *,
+    labels: list[str] | None = None,
+    align_by_labels: bool = True,
+    draw_filename_boundaries: bool = True,
+    show: bool = True,
+    shared_color_scale: bool = True,
+    annotate: bool = True,
+    figsize: tuple[float, float] | None = None,
+    left_title: str = "Text\u2013Video Cosine Similarity (Before)",
+    right_title: str = "Text\u2013Video Cosine Similarity (After)",
+):
+    """Plot two similarity matrices (left/right) in one figure.
+
+    The matrices are computed from two embedding pairs so you can compare
+    ``before`` and ``after`` runs directly.
+    """
+    import matplotlib.pyplot as plt
+
+    def _normalize_labels(raw_labels: list[str] | tuple[str, ...] | np.ndarray | None) -> list[str]:
+        if raw_labels is None:
+            return []
+        if isinstance(raw_labels, np.ndarray):
+            raw_labels = raw_labels.tolist()
+        if isinstance(raw_labels, tuple):
+            raw_labels = list(raw_labels)
+        if not isinstance(raw_labels, list):
+            return []
+        return [str(x) for x in raw_labels]
+
+    def _make_square(
+        matrix: np.ndarray,
+        vid_labels: list[str],
+        txt_labels: list[str],
+    ) -> tuple[np.ndarray, list[str], list[str]]:
+        n_text, n_video = matrix.shape
+        if n_text == n_video:
+            return matrix, vid_labels, txt_labels
+
+        n = max(n_text, n_video)
+        square = np.zeros((n, n), dtype=matrix.dtype)
+        square[:n_text, :n_video] = matrix
+        if n > n_text:
+            txt_labels = txt_labels + [""] * (n - n_text)
+        if n > n_video:
+            vid_labels = vid_labels + [""] * (n - n_video)
+        return square, vid_labels, txt_labels
+
+    def _base_name(lbl: str) -> str:
+        if not isinstance(lbl, str):
+            return str(lbl)
+        return lbl.split("#", 1)[0]
+
+    def _render_matrix(ax, matrix: np.ndarray, vid_labels: list[str], txt_labels: list[str], title: str, vmin: float | None, vmax: float | None) -> Any:
+        n_local_text, n_local_video = matrix.shape
+        im = ax.imshow(matrix, cmap="viridis", aspect="auto", vmin=vmin, vmax=vmax)
+        ax.set_xticks(range(n_local_video))
+        ax.set_yticks(range(n_local_text))
+        ax.set_xticklabels(vid_labels, rotation=45, ha="right", fontsize=8)
+        ax.set_yticklabels(txt_labels, fontsize=8)
+        ax.set_xlabel("Video")
+        ax.set_ylabel("Text")
+        ax.set_title(title)
+
+        if draw_filename_boundaries:
+            for idx in range(1, n_local_video):
+                if _base_name(vid_labels[idx]) != _base_name(vid_labels[idx - 1]):
+                    ax.axvline(
+                        x=idx - 0.5,
+                        color="red",
+                        linewidth=2.6,
+                        alpha=1.0,
+                        zorder=5,
+                    )
+            for idx in range(1, n_local_text):
+                if _base_name(txt_labels[idx]) != _base_name(txt_labels[idx - 1]):
+                    ax.axhline(
+                        y=idx - 0.5,
+                        color="red",
+                        linewidth=2.6,
+                        alpha=1.0,
+                        zorder=5,
+                    )
+
+        if annotate:
+            threshold = float(matrix.mean()) if matrix.size else 0.0
+            for i in range(n_local_text):
+                for j in range(n_local_video):
+                    color = "white" if matrix[i, j] < threshold else "black"
+                    ax.text(
+                        j,
+                        i,
+                        f"{matrix[i, j]:.2f}",
+                        ha="center",
+                        va="center",
+                        fontsize=7,
+                        color=color,
+                    )
+        return im
+
+    def _prepare_side(
+        video_embeddings,
+        text_embeddings,
+        label: str,
+    ) -> tuple[np.ndarray, np.ndarray, list[str], list[str], np.ndarray, str]:
+        vid_np, vid_labels = _unpack_embedding_data(video_embeddings)
+        txt_np, txt_labels = _unpack_embedding_data(text_embeddings)
+        vid_labels = _normalize_labels(vid_labels)
+        txt_labels = _normalize_labels(txt_labels)
+
+        if labels is not None:
+            vid_labels = labels[: len(vid_labels)] if len(labels) >= len(vid_labels) else [str(x) for x in labels]
+            txt_labels = labels[: len(txt_labels)] if len(labels) >= len(txt_labels) else [str(x) for x in labels]
+
+        if (
+            align_by_labels
+            and vid_labels is not None
+            and txt_labels is not None
+            and (vid_labels != txt_labels)
+        ):
+            try:
+                vid_np, txt_np, aligned_labels = align_embeddings_by_labels(
+                    vid_np,
+                    vid_labels,
+                    txt_np,
+                    txt_labels,
+                )
+                vid_labels = aligned_labels
+                txt_labels = aligned_labels
+            except ValueError as exc:
+                print(f"{label}: Label alignment skipped: {exc}")
+
+        if vid_np.ndim != 2 or txt_np.ndim != 2:
+            raise ValueError(f"{label}: embeddings must be 2D arrays")
+        if vid_np.shape[1] != txt_np.shape[1]:
+            raise ValueError(
+                f"{label}: video/text embedding dimensions must match "
+                f"(video: {vid_np.shape[1]}, text: {txt_np.shape[1]})"
+            )
+        if len(vid_labels) < vid_np.shape[0]:
+            vid_labels = [f"sample_{i}" for i in range(vid_np.shape[0])]
+        if len(txt_labels) < txt_np.shape[0]:
+            txt_labels = [f"sample_{i}" for i in range(txt_np.shape[0])]
+
+        matrix = txt_np @ vid_np.T
+        return vid_np, txt_np, vid_labels, txt_labels, matrix, label
+
+    left_vid_np, left_txt_np, left_vid_labels, left_txt_labels, left_matrix, left_label = _prepare_side(
+        before_video_data,
+        before_text_data,
+        "Left",
+    )
+    right_vid_np, right_txt_np, right_vid_labels, right_txt_labels, right_matrix, right_label = _prepare_side(
+        after_video_data,
+        after_text_data,
+        "Right",
+    )
+    if left_vid_np.size == 0 or left_txt_np.size == 0 or right_vid_np.size == 0 or right_txt_np.size == 0:
+        raise ValueError("Cannot render plots: one of the side embedding arrays is empty.")
+
+    left_matrix, left_vid_labels, left_txt_labels = _make_square(left_matrix, left_vid_labels, left_txt_labels)
+    right_matrix, right_vid_labels, right_txt_labels = _make_square(right_matrix, right_vid_labels, right_txt_labels)
+
+    finite_vals = []
+    if np.isfinite(left_matrix).any():
+        finite_vals.append(left_matrix[np.isfinite(left_matrix)])
+    if np.isfinite(right_matrix).any():
+        finite_vals.append(right_matrix[np.isfinite(right_matrix)])
+    if shared_color_scale and finite_vals:
+        vmin = float(np.min([vals.min() for vals in finite_vals]))
+        vmax = float(np.max([vals.max() for vals in finite_vals]))
+    else:
+        vmin = None
+        vmax = None
+
+    panel_w = max(5.0, max(len(left_vid_labels), len(right_vid_labels)) * 0.8)
+    panel_h = max(4.0, max(len(left_txt_labels), len(right_txt_labels)) * 0.7)
+    if figsize is None:
+        figsize = (panel_w * 2 + 2.5, panel_h)
+
+    fig, (left_ax, right_ax) = plt.subplots(1, 2, figsize=figsize, constrained_layout=True)
+    left_im = _render_matrix(
+        left_ax,
+        left_matrix,
+        left_vid_labels,
+        left_txt_labels,
+        left_title,
+        vmin=vmin,
+        vmax=vmax,
+    )
+    right_im = _render_matrix(
+        right_ax,
+        right_matrix,
+        right_vid_labels,
+        right_txt_labels,
+        right_title,
+        vmin=vmin,
+        vmax=vmax,
+    )
+
+    if shared_color_scale:
+        fig.colorbar(
+            left_im,
+            ax=[left_ax, right_ax],
+            fraction=0.046,
+            pad=0.04,
+            label="cosine similarity",
+        )
+    else:
+        fig.colorbar(left_im, ax=left_ax, fraction=0.046, pad=0.04, label="cosine similarity")
+        fig.colorbar(right_im, ax=right_ax, fraction=0.046, pad=0.04, label="cosine similarity")
+
+    if show:
+        plt.show()
+
+    def _print_stats(matrix: np.ndarray, title: str) -> None:
+        n = min(matrix.shape[0], matrix.shape[1])
+        if n == 0:
+            print(f"{title}: empty matrix")
+            return
+        diag_mean = float(np.mean(np.diag(matrix[:n, :n])))
+        mask = ~np.eye(n, dtype=bool)
+        off_diag_mean = float(np.mean(matrix[:n, :n][mask])) if n > 1 else float("nan")
+        print(f"{title}")
+        print(f"Diagonal mean:     {diag_mean:.4f}")
+        print(f"Off-diagonal mean: {off_diag_mean:.4f}")
+        print(f"Gap:               {diag_mean - off_diag_mean:.4f}")
+
+    _print_stats(left_matrix, left_label)
+    _print_stats(right_matrix, right_label)
 
     return None if show else fig
 
@@ -1689,7 +2101,6 @@ def align_embeddings_by_labels(
     dropped_v = len(video_labels) - len(keep_video_indices)
     dropped_t = len(text_labels) - len(keep_text_indices)
     print(
-        f"Aligned by labels: kept={len(keep_labels)}, "
         f"dropped_video={dropped_v}, dropped_text={dropped_t}"
     )
     return (

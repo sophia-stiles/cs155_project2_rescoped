@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -253,7 +254,12 @@ class HTMLVideoAnnotationVisualizer:
         return self.seconds_to_time_str(time_seconds)
 
     def load_annotations(self, video_file: str) -> dict[str, Any]:
-        """Load annotations for a specific video."""
+        """Load annotations for a specific video.
+
+        Supports two JSON formats:
+        - A plain array of annotation objects: [{text, t0, t1}, ...]
+        - A dict with a nested list under "video_descriptions" or "annotations"
+        """
         youtube_id = (
             self.video_mapping.get(video_file)
             or self.video_mapping.get(Path(video_file).name)
@@ -261,103 +267,41 @@ class HTMLVideoAnnotationVisualizer:
         )
         ann_path = os.path.join(self.ann_dir, f"{youtube_id}.json")
 
-        if os.path.exists(ann_path):
-            with open(ann_path) as f:
-                data = json.load(f)
+        if not os.path.exists(ann_path):
+            return {"annotations": [], "youtube_id": youtube_id}
 
-            summary = data.get("summary", "No summary")
-            summary_video_only = data.get("summary_video_only", "")
-            summary_audio_only = data.get("summary_audio_only", "")
-            raw_list = data.get("video_descriptions", data.get("annotations", []))
-            processed_annotations = []
+        with open(ann_path) as f:
+            data = json.load(f)
 
-            for ann_idx in range(len(raw_list)):
-                ann = raw_list[ann_idx]
-                if not isinstance(ann, dict):
-                    continue
-                # Prefer "text" (video_descriptions) then "desc" (annotations)
-                segment_text = ann.get("text") or ann.get("desc") or ""
-                if "t0" not in ann or "t1" not in ann:
-                    continue
-                t0_sec = self.time_to_seconds(ann["t0"])
-                t1_sec = self.time_to_seconds(ann["t1"])
-                t0_ui = self._time_for_ui(ann["t0"], t0_sec)
-                t1_ui = self._time_for_ui(ann["t1"], t1_sec)
-                processed_annotations.append(
-                    {
-                        "id": f"ann-{ann_idx}",
-                        "object_id": ann.get("object_id", f"event_{ann_idx + 1:03d}"),
-                        "start": t0_sec,
-                        "end": t1_sec,
-                        "text": str(segment_text),
-                        "audio": ann.get("audio", ""),
-                        "start_str": t0_ui,
-                        "end_str": t1_ui,
-                        "edited_desc": ann.get("edited_desc") == "Yes",
-                        "edited_audio": ann.get("edited_audio") == "Yes",
-                        "edited_start_time": ann.get("edited_start_time") == "Yes",
-                        "edited_end_time": ann.get("edited_end_time") == "Yes",
-                    }
-                )
-
-            def _process_query_list(raw_queries: Any, prefix: str) -> list[dict[str, Any]]:
-                processed: list[dict[str, Any]] = []
-                if not isinstance(raw_queries, list):
-                    return processed
-                for q_idx, query in enumerate(raw_queries):
-                    if not isinstance(query, dict):
-                        continue
-                    if "t0" not in query or "t1" not in query:
-                        continue
-                    t0_sec = self.time_to_seconds(query["t0"])
-                    t1_sec = self.time_to_seconds(query["t1"])
-                    t0_ui = self._time_for_ui(query["t0"], t0_sec)
-                    t1_ui = self._time_for_ui(query["t1"], t1_sec)
-                    processed.append(
-                        {
-                            "id": f"{prefix}-{q_idx}",
-                            "start": t0_sec,
-                            "end": t1_sec,
-                            "start_str": t0_ui,
-                            "end_str": t1_ui,
-                            "text": str(query.get("text", "")),
-                            "acknowledged": bool(query.get("acknowledged", False)),
-                            "edited_text": query.get("edited_text") == "Yes",
-                            "edited_time": query.get("edited_time") == "Yes",
-                        }
-                    )
-                return processed
-
-            visual_queries = _process_query_list(data.get("visual_queries", []), "vq")
-            audio_queries = _process_query_list(data.get("audio_queries", []), "aq")
-
-            return {
-                "summary": summary,
-                "summary_video_only": summary_video_only,
-                "summary_audio_only": summary_audio_only,
-                "annotations": processed_annotations,
-                "visual_queries": visual_queries,
-                "audio_queries": audio_queries,
-                "youtube_id": youtube_id,
-                "edited_summary": data.get("edited_summary") == "Yes",
-                "edited_summary_video_only": data.get("edited_summary_video_only") == "Yes",
-                "edited_summary_audio_only": data.get("edited_summary_audio_only") == "Yes",
-                "non_english": bool(data.get("non_english", False)),
-            }
+        if isinstance(data, list):
+            raw_list = data
         else:
-            return {
-                "summary": "No summary available for this video.",
-                "summary_video_only": "",
-                "summary_audio_only": "",
-                "annotations": [],
-                "visual_queries": [],
-                "audio_queries": [],
-                "youtube_id": youtube_id,
-                "edited_summary": False,
-                "edited_summary_video_only": False,
-                "edited_summary_audio_only": False,
-                "non_english": False,
-            }
+            raw_list = data.get("video_descriptions", data.get("annotations", []))
+
+        processed_annotations = []
+        for ann_idx, ann in enumerate(raw_list):
+            if not isinstance(ann, dict):
+                continue
+            segment_text = ann.get("text") or ann.get("desc") or ""
+            if "t0" not in ann or "t1" not in ann:
+                continue
+            t0_sec = self.time_to_seconds(ann["t0"])
+            t1_sec = self.time_to_seconds(ann["t1"])
+            t0_ui = self._time_for_ui(ann["t0"], t0_sec)
+            t1_ui = self._time_for_ui(ann["t1"], t1_sec)
+            processed_annotations.append(
+                {
+                    "id": f"ann-{ann_idx}",
+                    "start": t0_sec,
+                    "end": t1_sec,
+                    "text": str(segment_text),
+                    "audio": ann.get("audio", ""),
+                    "start_str": t0_ui,
+                    "end_str": t1_ui,
+                }
+            )
+
+        return {"annotations": processed_annotations, "youtube_id": youtube_id}
 
     def load_all_annotations(self) -> None:
         """Load annotations for all videos."""
@@ -464,30 +408,12 @@ class HTMLVideoAnnotationVisualizer:
                         payload = json.loads(post_data)
 
                         youtube_id = payload["youtube_id"]
-                        new_annotations = payload["annotations"]
-                        new_summary = payload.get("summary")
 
                         os.makedirs(self.server.output_dir, exist_ok=True)
                         output_ann_path = os.path.join(self.server.output_dir, f"{youtube_id}.json")
 
-                        updated_data = {
-                            "summary": new_summary,
-                            "summary_video_only": payload.get("summary_video_only", ""),
-                            "summary_audio_only": payload.get("summary_audio_only", ""),
-                            "summary_multimodal": payload.get("summary_multimodal", new_summary),
-                            "edited_summary": payload.get("edited_summary", "No"),
-                            "edited_summary_video_only": payload.get("edited_summary_video_only", "No"),
-                            "edited_summary_audio_only": payload.get("edited_summary_audio_only", "No"),
-                            "non_english": bool(payload.get("non_english", False)),
-                            "video_descriptions": payload.get("video_descriptions", []),
-                            "visual_queries": payload.get("visual_queries", []),
-                            "audio_queries": payload.get("audio_queries", []),
-                            # Backward-compat key
-                            "annotations": new_annotations,
-                        }
-
                         with open(output_ann_path, "w") as f:
-                            json.dump(updated_data, f, indent=4)
+                            json.dump(payload["annotations"], f, indent=2)
 
                         self.send_response(200)
                         self.end_headers()
@@ -518,14 +444,14 @@ class HTMLVideoAnnotationVisualizer:
                 try:
                     webbrowser.open(local_url)
                 except Exception:
-                    print("⚠️  Could not open browser automatically.")
+                    print("Could not open browser automatically.")
 
-                print("⏹️  Press Ctrl+C to stop server")
+                print("Server started!")
 
                 try:
                     server.serve_forever()
                 except KeyboardInterrupt:
-                    print("\n🛑 Server stopped")
+                    print("\nServer stopped")
                     server.server_close()
                 break
 
@@ -579,7 +505,8 @@ def main() -> None:
             print("Aborting. Please remove it or choose a different output directory.")
             sys.exit(1)
         else:
-            print("Continuing and overwriting existing files...")
+            shutil.rmtree(args.output_dir)
+            print(f"Deleted existing output directory: {args.output_dir}")
 
     visualizer = HTMLVideoAnnotationVisualizer(
         args.video_dir,
