@@ -799,7 +799,7 @@ def generate_html_content(
             if (!query) return;
             const newTimeInSeconds = timeStrToSeconds(newTimeStr);
             if (isNaN(newTimeInSeconds)) {{
-                alert("Invalid time format. Please use MM:SS.mmm");
+                alert("Invalid time format. Please use MM:SS.mmm or H:MM:SS.mmm");
                 updateDisplay();
                 return;
             }}
@@ -1123,7 +1123,7 @@ def generate_html_content(
             if (annotation && originalAnn) {{
                 const newTimeInSeconds = timeStrToSeconds(newTimeStr);
                 if (isNaN(newTimeInSeconds)) {{
-                    alert("Invalid time format. Please use MM:SS.mmm");
+                    alert("Invalid time format. Please use MM:SS.mmm or H:MM:SS.mmm");
                     updateDisplay(); // Re-render to show original value
                     return;
                 }}
@@ -1142,19 +1142,38 @@ def generate_html_content(
         }}
 
         function timeStrToSeconds(timeStr) {{
-            const parts = timeStr.split(':');
-            if (parts.length !== 2) return NaN;
+            if (timeStr == null) return NaN;
+            const sanitized = String(timeStr).trim().replace(/\\s+/g, '');
+            if (!sanitized) return NaN;
 
-            const secondsAndMs = parts[1].split('.');
-            if (secondsAndMs.length !== 2) return NaN;
+            const safeText = sanitized.replace(',', '.');
+            const splitParts = safeText.split('.');
+            if (splitParts.length > 2) return NaN;
+            const [hmsPart, fracPart = ''] = splitParts;
+            if (hmsPart.split(':').length < 2 || hmsPart.split(':').length > 3) return NaN;
 
-            const minutes = parseInt(parts[0], 10);
-            const seconds = parseInt(secondsAndMs[0], 10);
-            const milliseconds = parseInt(secondsAndMs[1], 10);
+            const hms = hmsPart.split(':');
+            let hours = 0;
+            let minutes;
+            let seconds;
 
-            if (isNaN(minutes) || isNaN(seconds) || isNaN(milliseconds)) return NaN;
+            if (hms.length === 3) {{
+                hours = parseInt(hms[0], 10);
+                minutes = parseInt(hms[1], 10);
+                seconds = parseInt(hms[2], 10);
+            }} else if (hms.length === 2) {{
+                minutes = parseInt(hms[0], 10);
+                seconds = parseInt(hms[1], 10);
+            }} else {{
+                return NaN;
+            }}
 
-            return minutes * 60 + seconds + milliseconds / 1000.0;
+            if (isNaN(hours) || isNaN(minutes) || isNaN(seconds)) return NaN;
+            if (!/^\\d*$/.test(fracPart)) return NaN;
+
+            const decimals = fracPart || '0';
+            const milliseconds = Math.min(999, Math.round(parseFloat('0.' + decimals) * 1000));
+            return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000.0;
         }}
 
 
@@ -1391,3 +1410,4 @@ def generate_html_content(
 </body>
 </html>"""
     return html_content
+
